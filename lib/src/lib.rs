@@ -706,15 +706,16 @@ impl Youtube {
         }
 
         if self.uncensored_enabled.load(Ordering::Acquire)
-            && let Some(replacement) = tokio::time::timeout(
-                Duration::from_secs(8),
-                self.uncensored.find(&info, stream.duration, async |query| {
-                    self.remote.search_songs(&query, "").await
-                }),
-            )
-            .await
-            .ok()
-            .flatten()
+            && let Some(replacement) = self.uncensored.find(
+                &info,
+                stream.duration,
+                async |query| self.remote.search_songs(&query, "").await,
+                async |query| self.remote.search_filtered(
+                    &query,
+                    &SearchFilter { kind: "video".into(), ..Default::default() },
+                    HeaderMap::new(),
+                ).await,
+            ).await
         {
             let original_title = info.title.clone();
             let original_author = info.author.clone();
@@ -1610,6 +1611,9 @@ impl Youtube {
                     snapshot["uncensored_enabled"] = true.into();
                     if let Some(replacement) = self.uncensored.mark(id) {
                         snapshot["censored"] = true.into();
+                        if replacement.is_none() && let Some(suggestion) = self.uncensored.suggestion(id) {
+                            snapshot["uncensored_suggestion"] = json!(suggestion);
+                        }
                         snapshot["uncensored_replacement"] = json!(replacement);
                     }
                 }
@@ -1623,7 +1627,7 @@ impl Youtube {
                     .ok_or("Укажите ссылку или ID исходного видео YouTube")?;
                 let marked = args["marked"].as_bool().ok_or("Укажите состояние отметки")?;
                 let replacement = args["replacement"].as_str().unwrap_or("");
-                self.uncensored.set_mark(&id, marked, replacement).await?;
+                self.uncensored.set_mark(&id, marked, replacement)?;
                 self.censored_list()
             }
             "mark_censored" => {
@@ -1639,7 +1643,7 @@ impl Youtube {
                         return Err("Трек уже сменился".into());
                     }
                 }
-                self.uncensored.set_mark(id, marked, args["replacement"].as_str().unwrap_or("")).await?;
+                self.uncensored.set_mark(id, marked, args["replacement"].as_str().unwrap_or(""))?;
                 Ok(Value::Null)
             }
             "play" | "play_id" | "queue_play" | "next" | "resume_saved" => self.launch_query(op, args).await,

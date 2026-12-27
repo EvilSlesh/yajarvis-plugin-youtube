@@ -4322,8 +4322,10 @@ mod tests {
             hex::encode(jarvis_home_common::random::<8>().unwrap())
         ));
         let marks = crate::uncensored::Uncensored::new(&dir);
-        marks.set_mark(&track.id, true, "").await.unwrap();
-        let replacement = marks.find(&track, 188.0, async |_| Ok(page)).await;
+        marks.set_mark(&track.id, true, "").unwrap();
+        let replacement = marks.find(&track, 188.0, async |_| Ok(page), async |_| {
+            panic!("a matching YouTube Music track skips video search")
+        }).await;
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(replacement.unwrap().id, "-tmSSWl-ZoA");
     }
