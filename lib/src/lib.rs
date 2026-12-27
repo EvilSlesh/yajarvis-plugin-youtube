@@ -706,16 +706,7 @@ impl Youtube {
         }
 
         if self.uncensored_enabled.load(Ordering::Acquire)
-            && let Some(replacement) = self.uncensored.find(
-                &info,
-                stream.duration,
-                async |query| self.remote.search_songs(&query, "").await,
-                async |query| self.remote.search_filtered(
-                    &query,
-                    &SearchFilter { kind: "video".into(), ..Default::default() },
-                    HeaderMap::new(),
-                ).await,
-            ).await
+            && let Some(replacement) = self.find_replacement(&info, stream.duration).await
         {
             let original_title = info.title.clone();
             let original_author = info.author.clone();
@@ -740,6 +731,19 @@ impl Youtube {
             }
         }
         Ok((info, stream, None))
+    }
+
+    async fn find_replacement(&self, track: &Track, duration: f64) -> Option<uncensored::Replacement> {
+        self.uncensored.find(
+            track,
+            duration,
+            async |query| self.remote.search_songs(&query, "").await,
+            async |query| self.remote.search_filtered(
+                &query,
+                &SearchFilter { kind: "video".into(), ..Default::default() },
+                HeaderMap::new(),
+            ).await,
+        ).await
     }
 
     fn launch(
@@ -1611,8 +1615,8 @@ impl Youtube {
                     snapshot["uncensored_enabled"] = true.into();
                     if let Some(replacement) = self.uncensored.mark(id) {
                         snapshot["censored"] = true.into();
-                        if replacement.is_none() && let Some(suggestion) = self.uncensored.suggestion(id) {
-                            snapshot["uncensored_suggestion"] = json!(suggestion);
+                        if replacement.is_none() && let Some(suggestions) = self.uncensored.suggestions(id) {
+                            snapshot["uncensored_suggestions"] = json!(suggestions);
                         }
                         snapshot["uncensored_replacement"] = json!(replacement);
                     }
@@ -1636,14 +1640,21 @@ impl Youtube {
                 }
                 let id = args["id"].as_str().filter(|id| valid_id(id)).ok_or("Неверный ID видео YouTube")?;
                 let marked = args["marked"].as_bool().ok_or("Укажите состояние отметки")?;
-                {
+                let replacement = args["replacement"].as_str().unwrap_or("");
+                let lookup = {
                     let state = self.state.lock().unwrap();
                     let target = state.replacement_for.as_deref().unwrap_or(&state.track.id);
                     if target != id || !matches!(state.phase, Phase::Playing | Phase::Paused) {
                         return Err("Трек уже сменился".into());
                     }
+                    self.uncensored.set_mark(id, marked, replacement)?;
+                    state.stream.as_ref()
+                        .filter(|_| marked && replacement.trim().is_empty())
+                        .map(|stream| (Track { id: id.into(), ..state.track.clone() }, stream.duration))
+                };
+                if let Some((track, duration)) = lookup {
+                    self.find_replacement(&track, duration).await;
                 }
-                self.uncensored.set_mark(id, marked, args["replacement"].as_str().unwrap_or(""))?;
                 Ok(Value::Null)
             }
             "play" | "play_id" | "queue_play" | "next" | "resume_saved" => self.launch_query(op, args).await,

@@ -1,5 +1,6 @@
 use crate::remote::{SearchItem, SearchPage, Track, valid_id, video_id};
 use jarvis_home_common::save;
+use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
@@ -10,18 +11,22 @@ use tokio::time::timeout;
 
 const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const CACHE_LIMIT: usize = 256;
+const SUGGESTION_LIMIT: usize = 3;
 const DURATION_TOLERANCE: i64 = 10;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Replacement {
     pub id: String,
+    title: String,
+    author: String,
+    #[serde(skip)]
     needs_confirmation: bool,
 }
 
 #[derive(Clone, Debug)]
 struct CacheEntry {
     checked: Instant,
-    replacement: Option<Replacement>,
+    candidates: Vec<Replacement>,
 }
 
 pub struct Uncensored {
@@ -89,12 +94,13 @@ impl Uncensored {
         Ok(())
     }
 
-    pub fn suggestion(&self, id: &str) -> Option<String> {
-        self.cache.lock().unwrap().get(id).and_then(|entry| {
-            let item = entry.replacement.as_ref()?;
-            (entry.checked.elapsed() < CACHE_TTL && item.needs_confirmation)
-                .then(|| item.id.clone())
-        })
+    pub fn suggestions(&self, id: &str) -> Option<Vec<Replacement>> {
+        self.cache
+            .lock()
+            .unwrap()
+            .get(id)
+            .filter(|entry| entry.checked.elapsed() < CACHE_TTL)
+            .map(|entry| entry.candidates.clone())
     }
 
     pub async fn find(
@@ -107,7 +113,7 @@ impl Uncensored {
         if let Some(id) = self.mark(&track.id)? {
             return (valid_id(&id) && id != track.id).then_some(Replacement {
                 id,
-                needs_confirmation: false,
+                ..Default::default()
             });
         }
         let title = normalize_title(&track.title);
@@ -116,13 +122,8 @@ impl Uncensored {
             return None;
         }
 
-        if let Some(entry) = self.cache.lock().unwrap().get(&track.id)
-            && entry.checked.elapsed() < CACHE_TTL
-        {
-            return entry
-                .replacement
-                .clone()
-                .filter(|item| !item.needs_confirmation);
+        if let Some(candidates) = self.suggestions(&track.id) {
+            return automatic_candidate(&candidates);
         }
 
         let query = format!("{title} {artist}");
@@ -132,18 +133,19 @@ impl Uncensored {
             search_songs(format!("{query} explicit")),
         )
         .await;
-        let mut replacement = songs
+        let mut candidates = songs
             .as_ref()
             .ok()
             .and_then(|result| result.as_ref().ok())
-            .and_then(|page| choose_candidate(&page.items, track, duration));
-        if replacement.is_none() {
+            .map(|page| choose_candidate(&page.items, track, duration))
+            .unwrap_or_default();
+        if candidates.is_empty() {
             let Ok(Ok(page)) = timeout(Duration::from_secs(5), search_videos(query)).await else {
                 log::debug!("YouTube: поиск версии без цензуры среди видео не удался");
                 return None;
             };
-            replacement = choose_video(&page.items, track, duration);
-            if replacement.is_none() && !matches!(songs, Ok(Ok(_))) {
+            candidates = choose_video(&page.items, track, duration);
+            if candidates.is_empty() && !matches!(songs, Ok(Ok(_))) {
                 return None;
             }
         }
@@ -161,100 +163,121 @@ impl Uncensored {
                 cache.remove(&oldest);
             }
         }
+        let replacement = automatic_candidate(&candidates);
         cache.insert(
             track.id.clone(),
             CacheEntry {
                 checked: Instant::now(),
-                replacement: replacement.clone(),
+                candidates,
             },
         );
-        replacement.filter(|item| !item.needs_confirmation)
+        replacement
     }
 }
 
-fn choose_candidate(items: &[SearchItem], original: &Track, duration: f64) -> Option<Replacement> {
+fn automatic_candidate(candidates: &[Replacement]) -> Option<Replacement> {
+    candidates
+        .first()
+        .filter(|item| !item.needs_confirmation)
+        .cloned()
+}
+
+fn ranked_candidates(mut matches: Vec<(bool, u64, &SearchItem)>) -> Vec<Replacement> {
+    matches.sort_by_key(|(unlabeled, delta, _)| (*unlabeled, *delta));
+    matches
+        .into_iter()
+        .take(SUGGESTION_LIMIT)
+        .map(|(needs_confirmation, _, item)| Replacement {
+            id: item.id.clone(),
+            title: item.title.clone(),
+            author: item.author.clone(),
+            needs_confirmation,
+        })
+        .collect()
+}
+
+fn choose_candidate(items: &[SearchItem], original: &Track, duration: f64) -> Vec<Replacement> {
     let original_title = normalize_title(&original.title);
     let original_author = normalize(artist_name(&original.author));
     let original_duration = duration.round() as i64;
 
-    items
-        .iter()
-        .filter(|item| item.kind == "track" && item.is_explicit && item.id != original.id)
-        .filter_map(|item| {
-            let item_duration = parse_duration(&item.duration)?;
-            if (item_duration - original_duration).abs() > DURATION_TOLERANCE
-                || normalize_title(&item.title) != original_title
-                || !same_artist(&item.author, &original_author)
-            {
-                return None;
-            }
-            Some((item_duration.abs_diff(original_duration), item))
-        })
-        .min_by_key(|(delta, _)| *delta)
-        .map(|(_, item)| Replacement {
-            id: item.id.clone(),
-            needs_confirmation: false,
-        })
+    ranked_candidates(
+        items
+            .iter()
+            .filter(|item| item.kind == "track" && item.is_explicit && item.id != original.id)
+            .filter_map(|item| {
+                let item_duration = parse_duration(&item.duration)?;
+                if (item_duration - original_duration).abs() > DURATION_TOLERANCE
+                    || normalize_title(&item.title) != original_title
+                    || !same_artist(&item.author, &original_author)
+                {
+                    return None;
+                }
+                Some((false, item_duration.abs_diff(original_duration), item))
+            })
+            .collect(),
+    )
 }
 
-fn choose_video(items: &[SearchItem], original: &Track, duration: f64) -> Option<Replacement> {
+fn choose_video(items: &[SearchItem], original: &Track, duration: f64) -> Vec<Replacement> {
     let title = normalize_title(&original.title);
     let artist = normalize(artist_name(&original.author));
     let duration = duration.round() as i64;
 
-    items
-        .iter()
-        .filter(|item| {
-            item.kind == "video" && !item.is_short && valid_id(&item.id) && item.id != original.id
-        })
-        .filter_map(|item| {
-            let delta = parse_duration(&item.duration)?.abs_diff(duration);
-            if delta > DURATION_TOLERANCE as u64 {
-                return None;
-            }
-            let lower = item.title.trim().to_lowercase();
-            let mut song = lower.as_str();
-            let mut labeled = false;
-            while let Some((base, suffix)) = song.rsplit_once(['(', '[']) {
-                let Some(suffix) = suffix.strip_suffix([')', ']']) else {
-                    break;
-                };
-                let suffix = suffix.trim();
-                if matches!(suffix, "uncensored" | "без цензуры") {
-                    labeled = true;
-                } else if !suffix.starts_with("prod.") && !suffix.starts_with("prod by ") {
-                    break;
+    ranked_candidates(
+        items
+            .iter()
+            .filter(|item| {
+                item.kind == "video"
+                    && !item.is_short
+                    && valid_id(&item.id)
+                    && item.id != original.id
+            })
+            .filter_map(|item| {
+                let delta = parse_duration(&item.duration)?.abs_diff(duration);
+                if delta > DURATION_TOLERANCE as u64 {
+                    return None;
                 }
-                song = base.trim_end();
-            }
-            for suffix in [" - uncensored", " - без цензуры"] {
-                if let Some(base) = song.strip_suffix(suffix) {
-                    song = base;
-                    labeled = true;
+                let lower = item.title.trim().to_lowercase();
+                let mut song = lower.as_str();
+                let mut labeled = false;
+                while let Some((base, suffix)) = song.rsplit_once(['(', '[']) {
+                    let Some(suffix) = suffix.strip_suffix([')', ']']) else {
+                        break;
+                    };
+                    let suffix = suffix.trim();
+                    if matches!(suffix, "uncensored" | "без цензуры") {
+                        labeled = true;
+                    } else if !suffix.starts_with("prod.") && !suffix.starts_with("prod by ") {
+                        break;
+                    }
+                    song = base.trim_end();
                 }
-            }
+                for suffix in [" - uncensored", " - без цензуры"] {
+                    if let Some(base) = song.strip_suffix(suffix) {
+                        song = base;
+                        labeled = true;
+                    }
+                }
 
-            let from_artist = same_artist(&item.author, &artist);
-            let matches = (from_artist && normalize(song) == title)
-                || song
-                    .split_once(['-', '–', '—'])
-                    .is_some_and(|(prefix, song)| {
-                        let prefix = normalize(prefix);
-                        normalize(song) == title
-                            && (prefix == artist
-                                || (from_artist
-                                    && !prefix.is_empty()
-                                    && artist
-                                        .strip_suffix(&prefix)
-                                        .is_some_and(|rest| rest.ends_with(' '))))
-                    });
-            matches.then_some((!labeled, delta, item))
-        })
-        .min_by_key(|(needs_confirmation, delta, _)| (*needs_confirmation, *delta))
-        .map(|(needs_confirmation, _, item)| Replacement {
-            id: item.id.clone(),
-            needs_confirmation,
-        })
+                let from_artist = same_artist(&item.author, &artist);
+                let matches = (from_artist && normalize(song) == title)
+                    || song
+                        .split_once(['-', '–', '—'])
+                        .is_some_and(|(prefix, song)| {
+                            let prefix = normalize(prefix);
+                            normalize(song) == title
+                                && (prefix == artist
+                                    || (from_artist
+                                        && !prefix.is_empty()
+                                        && artist
+                                            .strip_suffix(&prefix)
+                                            .is_some_and(|rest| rest.ends_with(' '))))
+                        });
+                matches.then_some((!labeled, delta, item))
+            })
+            .collect(),
+    )
 }
 
 fn normalize(value: &str) -> String {
@@ -421,6 +444,11 @@ mod tests {
                                 title: format!("{video_title} (кавер)"),
                                 ..video.clone()
                             },
+                            SearchItem {
+                                id: "alternate12".into(),
+                                duration: if duration == "2:11" { "2:16" } else { "2:49" }.into(),
+                                ..video.clone()
+                            },
                             video.clone(),
                         ],
                         ..Default::default()
@@ -428,10 +456,13 @@ mod tests {
                 })
                 .await;
             assert!(found.is_none());
-            assert_eq!(marks.suggestion(original).as_deref(), Some(target));
+            let suggestions = marks.suggestions(original).unwrap();
+            assert_eq!(suggestions.len(), 2);
+            assert_eq!(suggestions[0].id, target);
+            assert_eq!(suggestions[1].id, "alternate12");
             assert!(marks.find(&track, seconds, unused, unused).await.is_none());
             marks.set_mark(original, true, target).unwrap();
-            assert!(marks.suggestion(original).is_none());
+            assert!(marks.suggestions(original).is_none());
             assert_eq!(
                 marks
                     .find(&track, seconds, unused, unused)
@@ -455,7 +486,7 @@ mod tests {
                 })
                 .await;
             assert_eq!(found.unwrap().id, target);
-            assert!(marks.suggestion(original).is_none());
+            assert_eq!(marks.suggestions(original).unwrap()[0].id, target);
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -513,7 +544,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            choose_candidate(&[candidate], &original, 222.0).unwrap().id,
+            choose_candidate(&[candidate], &original, 222.0)[0].id,
             "explicit123"
         );
     }
