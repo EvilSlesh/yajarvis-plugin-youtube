@@ -100,7 +100,7 @@ struct State {
     track: Track,
     pos: f64,
     stream: Option<Stream>,
-    replacement_for: Option<String>,
+    replacement_original: Option<(Track, Stream)>,
     queue: VecDeque<Track>,
     related: VecDeque<Track>,
     history: BTreeMap<String, Saved>,
@@ -215,6 +215,9 @@ impl State {
         self.proposal
             .as_ref()
             .is_some_and(|(until, tracks)| Instant::now() < *until && !tracks.is_empty())
+    }
+    fn censor_target(&self) -> &str {
+        self.replacement_original.as_ref().map_or(&self.track.id, |(track, _)| &track.id)
     }
     fn current(&self) -> Value {
         let active = self.phase != Phase::Idle;
@@ -519,6 +522,7 @@ impl Youtube {
             } else {
                 state.phase = Phase::Idle;
                 state.stream = None;
+                state.replacement_original = None;
                 state.track = Track::default();
                 state.pos = 0.0;
             }
@@ -708,22 +712,8 @@ impl Youtube {
         if self.uncensored_enabled.load(Ordering::Acquire)
             && let Some(replacement) = self.find_replacement(&info, stream.duration).await
         {
-            let original_title = info.title.clone();
-            let original_author = info.author.clone();
-            let resolved = tokio::time::timeout(Duration::from_secs(8), async {
-                if !auth.is_empty() {
-                    self.remote.resolve(&replacement.id, auth.clone(), true).await
-                } else {
-                    self.remote.resolve(&replacement.id, HeaderMap::new(), prefer_tv).await
-                }
-            })
-            .await
-            .map_err(|_| "таймаут загрузки версии без цензуры".to_string())
-            .and_then(|result| result);
-            match resolved {
-                Ok((mut replacement_info, replacement_stream)) => {
-                    replacement_info.title = original_title;
-                    replacement_info.author = original_author;
+            match self.resolve_replacement(&info, &replacement.id, auth, prefer_tv).await {
+                Ok((replacement_info, replacement_stream)) => {
                     log::info!("YouTube: заменяю цензурированную версию на {}", replacement.id);
                     return Ok((replacement_info, replacement_stream, Some((info, stream))));
                 }
@@ -731,6 +721,23 @@ impl Youtube {
             }
         }
         Ok((info, stream, None))
+    }
+
+    async fn resolve_replacement(
+        &self,
+        original: &Track,
+        id: &str,
+        auth: HeaderMap,
+        prefer_tv: bool,
+    ) -> Result<(Track, Stream), String> {
+        let prefer_tv = prefer_tv || !auth.is_empty();
+        let (_, stream) = tokio::time::timeout(
+            Duration::from_secs(8),
+            self.remote.resolve(id, auth, prefer_tv),
+        )
+        .await
+        .map_err(|_| "таймаут загрузки версии без цензуры".to_string())??;
+        Ok((Track { id: id.into(), ..original.clone() }, stream))
     }
 
     async fn find_replacement(&self, track: &Track, duration: f64) -> Option<uncensored::Replacement> {
@@ -744,6 +751,60 @@ impl Youtube {
                 HeaderMap::new(),
             ).await,
         ).await
+    }
+
+    async fn switch_replacement(
+        self: &Arc<Self>,
+        generation: u64,
+        original_id: &str,
+        mark: Option<String>,
+        track: Track,
+        stream: Stream,
+    ) {
+        let _request = self.request.lock().await;
+        let (generation, pos, paused, task, save_bytes) = {
+            let mut state = self.state.lock().unwrap();
+            if state.generation != generation
+                || self.closed.load(Ordering::Acquire)
+                || state.censor_target() != original_id
+                || state.track.id == track.id
+                || !matches!(state.phase, Phase::Playing | Phase::Paused)
+                || !self.uncensored_enabled.load(Ordering::Acquire)
+                || self.uncensored.mark(original_id) != Some(mark)
+            {
+                return;
+            }
+            let Some(current_stream) = state.stream.clone() else { return };
+            let save_bytes = self.record_progress(&mut state, false);
+            if state.replacement_original.is_none() {
+                state.replacement_original = Some((state.track.clone(), current_stream));
+            }
+            let paused = state.phase == Phase::Paused;
+            state.generation = state.generation.wrapping_add(1);
+            state.track = track.clone();
+            state.stream = Some(stream.clone());
+            if stream.duration > 0.0 {
+                state.pos = state.pos.min((stream.duration - 0.1).max(0.0));
+            }
+            if !paused {
+                state.phase = Phase::Buffering;
+            }
+            state.saved = None;
+            state.error.clear();
+            (state.generation, state.pos, paused, state.task.take(), save_bytes)
+        };
+        self.wake.notify_one();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(bytes) = save_bytes {
+            self.persist_progress_bg(bytes);
+        }
+        log::info!("YouTube: применяю сохранённую замену на {}", track.id);
+        if !paused {
+            self.launch(generation, vec![track], pos, Some(stream), true, false, false);
+        }
     }
 
     fn launch(
@@ -769,7 +830,7 @@ impl Youtube {
         };
         state.track = tracks.first().cloned().unwrap_or_default();
         if stream.is_none() {
-            state.replacement_for = None;
+            state.replacement_original = None;
         }
         state.stream = stream.clone();
         state.pos = start;
@@ -820,7 +881,7 @@ impl Youtube {
             } else {
                 self.resolve(track, force_tv).await
             };
-            let (track, source, original) = match resolved {
+            let (track, source, mut original) = match resolved {
                 Ok(value) => value,
                 Err(e) => {
                     last = e;
@@ -855,8 +916,10 @@ impl Youtube {
                 if state.generation != generation {
                     return;
                 }
-                if !reused_stream || state.track.id != track.id {
-                    state.replacement_for = original.as_ref().map(|(track, _)| track.id.clone());
+                if reused_stream && state.track.id == track.id {
+                    original = state.replacement_original.clone();
+                } else {
+                    state.replacement_original = original.clone();
                 }
                 state.track = track.clone();
                 state.stream = Some(source.clone());
@@ -1607,8 +1670,8 @@ impl Youtube {
                 let state = self.state.lock().unwrap();
                 let mut snapshot = state.snapshot(radio);
                 let enabled = self.uncensored_enabled.load(Ordering::Acquire);
-                let id = state.replacement_for.as_deref().unwrap_or(&state.track.id);
-                if enabled || state.replacement_for.is_some() {
+                let id = state.censor_target();
+                if enabled || state.replacement_original.is_some() {
                     snapshot["censor_target"] = json!(id);
                 }
                 if enabled {
@@ -1641,19 +1704,29 @@ impl Youtube {
                 let id = args["id"].as_str().filter(|id| valid_id(id)).ok_or("Неверный ID видео YouTube")?;
                 let marked = args["marked"].as_bool().ok_or("Укажите состояние отметки")?;
                 let replacement = args["replacement"].as_str().unwrap_or("");
-                let lookup = {
+                let (track, playing_id, duration, generation, mark) = {
                     let state = self.state.lock().unwrap();
-                    let target = state.replacement_for.as_deref().unwrap_or(&state.track.id);
-                    if target != id || !matches!(state.phase, Phase::Playing | Phase::Paused) {
+                    if state.censor_target() != id || !matches!(state.phase, Phase::Playing | Phase::Paused) {
                         return Err("Трек уже сменился".into());
                     }
                     self.uncensored.set_mark(id, marked, replacement)?;
-                    state.stream.as_ref()
-                        .filter(|_| marked && replacement.trim().is_empty())
-                        .map(|stream| (Track { id: id.into(), ..state.track.clone() }, stream.duration))
+                    (
+                        Track { id: id.into(), ..state.track.clone() },
+                        state.track.id.clone(),
+                        state.dur(),
+                        state.generation,
+                        self.uncensored.mark(id),
+                    )
                 };
-                if let Some((track, duration)) = lookup {
-                    self.find_replacement(&track, duration).await;
+                if let Some(mark) = mark
+                    && let Some(replacement) = self.find_replacement(&track, duration).await
+                    && replacement.id != playing_id
+                {
+                    let auth = self.account.headers(false).await.unwrap_or_default();
+                    match self.resolve_replacement(&track, &replacement.id, auth, false).await {
+                        Ok((track, stream)) => self.switch_replacement(generation, id, mark, track, stream).await,
+                        Err(error) => log::debug!("YouTube: сохранить замену удалось, переключение отложено: {error}"),
+                    }
                 }
                 Ok(Value::Null)
             }
@@ -2881,6 +2954,58 @@ mod tests {
         assert_eq!(snap["pos"], 42.0);
         assert_eq!(snap["track"]["ID"], "dQw4w9WgXcQ");
         assert_eq!(snap["next"][0]["ID"], "jNQXAC9IVRw");
+    }
+
+    #[tokio::test]
+    async fn applying_a_replacement_keeps_queue_position_and_pause() {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-yt-switch-test-{}",
+            hex::encode(random::<8>().unwrap())
+        ));
+        let yt = Arc::new(Youtube::new(Host::new(
+            Arc::new(|_, _| Box::pin(async { Err("Сеть отключена в тесте".into()) })),
+            dir.clone(),
+        )));
+        yt.uncensored_enabled.store(true, Ordering::Release);
+        let source = Stream {
+            url: "http://127.0.0.1:9".parse().unwrap(),
+            agent: "", client: "", length: 0, duration: 164.0, ready: Instant::now(),
+            itag: 0, bitrate: 0, loudness_db: None, available_summary: String::new(),
+        };
+
+        for (original, replacement, paused) in [
+            ("WOBqcF6PW_8", "apWlgn-nrEE", false),
+            ("y6lDQfLIioU", "Vzy7u7I6Z0U", true),
+        ] {
+            let generation = {
+                let mut state = yt.state.lock().unwrap();
+                state.track = Track::from_id(original.into());
+                state.stream = Some(source.clone());
+                state.phase = if paused { Phase::Paused } else { Phase::Playing };
+                state.pos = 32.0;
+                state.queue = VecDeque::from([Track::from_id("queued12345".into())]);
+                state.generation
+            };
+            yt.uncensored.set_mark(original, true, replacement).unwrap();
+            let track = Track::from_id(replacement.into());
+            yt.switch_replacement(generation.wrapping_add(1), original, Some(replacement.into()),
+                track.clone(), source.clone()).await;
+            assert_eq!(yt.state.lock().unwrap().track.id, original);
+
+            yt.switch_replacement(generation, original, Some(replacement.into()), track, source.clone()).await;
+            {
+                let state = yt.state.lock().unwrap();
+                assert_eq!(state.track.id, replacement);
+                assert_eq!(state.censor_target(), original);
+                assert_eq!(state.pos, 32.0);
+                assert_eq!(state.queue[0].id, "queued12345");
+                assert!(state.phase == if paused { Phase::Paused } else { Phase::Buffering });
+                assert_eq!(state.task.is_some(), !paused);
+            }
+            yt.halt(false).await;
+        }
+        let _saved = yt.save_lock.lock().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
