@@ -115,6 +115,8 @@ struct State {
     shorts: Option<ShortsSearch>,
     paused_seek: bool,
     played: VecDeque<Track>,
+    back: Vec<Track>,
+    forward: Vec<Track>,
     error: String,
     task: Option<JoinHandle<()>>,
 }
@@ -156,10 +158,54 @@ impl State {
         }
     }
 
+    fn push_back(&mut self) {
+        if !self.track.id.is_empty() && !self.back.last().is_some_and(|t| t.id == self.track.id) {
+            self.back.push(self.track.clone());
+            if self.back.len() > 50 {
+                self.back.remove(0);
+            }
+        }
+    }
+
+    fn remember_previous(&mut self) {
+        self.push_back();
+        self.forward.clear();
+    }
+
+    fn step_back(&mut self) -> Option<Track> {
+        let previous = self.back.pop()?;
+        if !self.track.id.is_empty() && !self.forward.last().is_some_and(|t| t.id == self.track.id) {
+            self.forward.push(self.track.clone());
+            if self.forward.len() > 50 {
+                self.forward.remove(0);
+            }
+        }
+        Some(previous)
+    }
+
+    /// Старая панель для YouTube присылала «назад» как play_id предыдущего трека.
+    fn step_back_to(&mut self, id: &str) -> Option<Track> {
+        if self.back.last().is_some_and(|t| t.id == id) {
+            self.step_back()
+        } else {
+            None
+        }
+    }
+
+    fn step_forward(&mut self) -> Option<Track> {
+        let next = self.forward.pop()?;
+        self.push_back();
+        Some(next)
+    }
+
     fn advance_queue(&mut self) -> Option<Track> {
+        if let Some(next) = self.step_forward() {
+            return Some(next);
+        }
         if self.queue.is_empty() && !self.repeat_all {
             return None;
         }
+        self.remember_previous();
         self.remember_current();
         if self.queue.is_empty() {
             if !self.playlist && !self.related.is_empty() {
@@ -234,8 +280,10 @@ impl State {
     fn snapshot(&self, radio: bool) -> Value {
         let active = self.phase != Phase::Idle;
         let next: Vec<_> = self
-            .queue
+            .forward
             .iter()
+            .rev()
+            .chain(self.queue.iter())
             .chain(self.related.iter().filter(|_| radio))
             .take(50)
             .collect();
@@ -256,12 +304,15 @@ impl State {
             .collect();
         let liked = active && self.liked_ids.contains(&self.track.id);
         let liked_ids: Vec<_> = self.liked_ids.iter().cloned().collect();
+        let can_next = !self.forward.is_empty() || !self.queue.is_empty() || self.repeat || self.repeat_all
+            || (radio && !self.track.id.is_empty()) || !self.playlist;
         json!({
             "source":"youtube", "playing":self.playing(), "paused":self.phase==Phase::Paused,
             "loading":matches!(self.phase, Phase::Loading | Phase::Buffering), "track":if active{self.track.clone()}else{Track::default()},
             "pos":if active{self.pos}else{0.0}, "dur":if active{self.dur()}else{0.0},
             "client":self.stream.as_ref().map_or("",|v|v.client), "next":next, "queue":self.queue.len(),
-            "radio":radio, "can_reorder":true, "repeat_mode":self.repeat_mode(), "repeat":self.repeat, "liked":liked, "liked_ids":liked_ids, "history":history, "error":self.error
+            "radio":radio, "can_reorder":true, "can_prev":!self.back.is_empty(), "can_next":can_next,
+            "repeat_mode":self.repeat_mode(), "repeat":self.repeat, "liked":liked, "liked_ids":liked_ids, "history":history, "error":self.error
         })
     }
 }
@@ -1070,11 +1121,11 @@ impl Youtube {
                 } else if state.personal {
                     (None, true, VecDeque::new())
                 } else if radio {
-                    (
-                        None,
-                        false,
-                        std::mem::take(&mut state.related),
-                    )
+                    let candidates = std::mem::take(&mut state.related);
+                    if !candidates.is_empty() {
+                        state.remember_previous();
+                    }
+                    (None, false, candidates)
                 } else {
                     (None, false, VecDeque::new())
                 }
@@ -1092,6 +1143,7 @@ impl Youtube {
                 }
                 match self.related(&track.id).await {
                     Ok(related) if !related.is_empty() => {
+                        self.state.lock().unwrap().remember_previous();
                         pending = related.into();
                         continue;
                     }
@@ -1226,6 +1278,7 @@ impl Youtube {
     async fn launch_query(self: &Arc<Self>, op: &str, args: &Value) -> Result<Value, String> {
         let lock = self.request.lock().await;
         let query = text(&args["query"]);
+        let mut history_step = false;
         let (tracks, start) = match op {
             "play" => {
                 if let Some(pid) = playlist_id_from_url(&query) {
@@ -1255,31 +1308,44 @@ impl Youtube {
                 let id = video_id(&id)
                     .or_else(|| valid_id(&id).then_some(id))
                     .ok_or("Неверный ID видео YouTube")?;
-                let mut track = Track {
-                    id: id.clone(),
-                    title: text(&args["title"]).trim().to_string(),
-                    author: text(&args["author"]).trim().to_string(),
+                if let Some(previous) = self.state.lock().unwrap().step_back_to(&id) {
+                    history_step = true;
+                    (vec![previous], 0.0)
+                } else {
+                    let mut track = Track {
+                        id: id.clone(),
+                        title: text(&args["title"]).trim().to_string(),
+                        author: text(&args["author"]).trim().to_string(),
+                    };
+                    if track.title == track.id {
+                        track.title.clear();
+                    }
+                    if (needs_title(&track) || track.author.is_empty())
+                        && let Some(known) = self.lookup_known_track(&id).await
+                    {
+                        if needs_title(&track) && !needs_title(&known) {
+                            track.title = known.title;
+                        }
+                        if track.author.is_empty() && !known.author.is_empty() {
+                            track.author = known.author;
+                        }
+                    }
+                    self.state.lock().unwrap().personal = false;
+                    (vec![track], 0.0)
+                }
+            }
+            "prev" => {
+                let previous = self.state.lock().unwrap().step_back();
+                let Some(track) = previous else {
+                    return Err("Предыдущего трека нет".into());
                 };
-                if track.title == track.id {
-                    track.title.clear();
-                }
-                if (needs_title(&track) || track.author.is_empty())
-                    && let Some(known) = self.lookup_known_track(&id).await
-                {
-                    if needs_title(&track) && !needs_title(&known) {
-                        track.title = known.title;
-                    }
-                    if track.author.is_empty() && !known.author.is_empty() {
-                        track.author = known.author;
-                    }
-                }
-                self.state.lock().unwrap().personal = false;
                 (vec![track], 0.0)
             }
             "queue_play" => {
                 let radio = self.radio().await;
                 let mut state = self.state.lock().unwrap();
                 let track = state.edit_queue(op, args, radio)?;
+                state.remember_previous();
                 state.remember_current();
                 (vec![track], 0.0)
             }
@@ -1292,7 +1358,11 @@ impl Youtube {
                     let radio = radio && !state.playlist;
                     let next = state.advance_queue().or_else(|| {
                         if radio {
-                            state.related.pop_front()
+                            let next = state.related.pop_front();
+                            if next.is_some() {
+                                state.remember_previous();
+                            }
+                            next
                         } else {
                             None
                         }
@@ -1302,7 +1372,11 @@ impl Youtube {
                 let tracks = if let Some(next) = queued {
                     vec![next]
                 } else if valid_id(&seed) && radio {
-                    self.related(&seed).await?
+                    let related = self.related(&seed).await?;
+                    if !related.is_empty() {
+                        self.state.lock().unwrap().remember_previous();
+                    }
+                    related
                 } else {
                     return Err("В очереди ничего нет".into());
                 };
@@ -1331,8 +1405,12 @@ impl Youtube {
             return Err("YouTube ничего не нашёл".into());
         }
         let from_search = op == "play" && tracks.len() > 1;
+        let keep_queue = matches!(op, "next" | "queue_play" | "prev") || history_step;
+        if !keep_queue {
+            self.state.lock().unwrap().remember_previous();
+        }
         let (_, generation) = self.halt(false).await;
-        if !matches!(op, "next" | "queue_play") {
+        if !keep_queue {
             let mut state = self.state.lock().unwrap();
             if state.generation == generation {
                 state.played.clear();
@@ -1481,6 +1559,7 @@ impl Youtube {
                 }
                 state.proposal.take().unwrap().1.pop_front().unwrap()
             };
+            self.state.lock().unwrap().remember_previous();
             let (_, generation) = self.halt(false).await;
             {
                 let mut state = self.state.lock().unwrap();
@@ -1545,6 +1624,7 @@ impl Youtube {
             let mut iter = items.into_iter();
             let first = iter.next().ok_or("Подходящих видео YouTube нет")?;
             let rest: VecDeque<Track> = iter.collect();
+            self.state.lock().unwrap().remember_previous();
             let (_, generation) = self.halt(false).await;
             {
                 let mut state = self.state.lock().unwrap();
@@ -1642,7 +1722,7 @@ impl Youtube {
                 self.uncensored.set_mark(id, marked, args["replacement"].as_str().unwrap_or("")).await?;
                 Ok(Value::Null)
             }
-            "play" | "play_id" | "queue_play" | "next" | "resume_saved" => self.launch_query(op, args).await,
+            "play" | "play_id" | "queue_play" | "next" | "prev" | "resume_saved" => self.launch_query(op, args).await,
             "library" => self.load_library(
                 args["refresh"] == true,
                 args["offset"].as_u64().unwrap_or(0) as usize,
@@ -2123,6 +2203,7 @@ impl Youtube {
         }
         let total = tracks.len();
         let first = tracks.remove(0);
+        self.state.lock().unwrap().remember_previous();
         let (_, generation) = self.halt(false).await;
         {
             let mut state = self.state.lock().unwrap();
@@ -2653,6 +2734,54 @@ mod tests {
         assert_eq!(s.advance_queue().unwrap().id, "c");
         assert!(s.advance_queue().is_none());
         assert!(!s.playlist);
+    }
+
+    #[test]
+    fn previous_and_next_walk_played_history_and_legacy_panel_back() {
+        let t = |id: &str| Track { id: id.into(), ..Default::default() };
+        let mut s = State { track: t("a"), ..State::default() };
+        s.queue.extend([t("b"), t("c")]);
+        s.track = s.advance_queue().unwrap();
+        assert_eq!(s.track.id, "b");
+        s.track = s.advance_queue().unwrap();
+        assert_eq!(s.track.id, "c");
+        assert_eq!(s.snapshot(false)["can_prev"], true);
+        let prev = s.step_back().unwrap();
+        assert_eq!(prev.id, "b");
+        s.track = prev;
+        let prev = s.step_back().unwrap();
+        assert_eq!(prev.id, "a");
+        s.track = prev;
+        assert!(s.step_back().is_none());
+        assert_eq!(s.snapshot(false)["can_prev"], false);
+        let next = s.advance_queue().unwrap();
+        assert_eq!(next.id, "b");
+        s.track = next;
+        let next = s.advance_queue().unwrap();
+        assert_eq!(next.id, "c");
+        s.track = next;
+        // Старая панель шлёт «назад» как play_id предыдущего трека: это шаг по истории,
+        // а следующий «вперёд» возвращает трек, с которого перелистнули.
+        let legacy = s.step_back_to("b").unwrap();
+        assert_eq!(legacy.id, "b");
+        s.track = legacy;
+        assert_eq!(s.snapshot(false)["next"][0]["ID"], "c");
+        let forward = s.advance_queue().unwrap();
+        assert_eq!(forward.id, "c");
+    }
+
+    #[tokio::test]
+    async fn prev_is_dispatched_to_the_player_command() {
+        let host = Host::new(
+            Arc::new(|_, _| Box::pin(async { Ok(json!({})) })),
+            std::env::temp_dir().join(format!("jarvis-yt-prev-{}", std::process::id())),
+        );
+        let yt = Arc::new(Youtube::new(host));
+        assert_eq!(
+            yt.command("prev", &Value::Null).await.unwrap_err(),
+            "Предыдущего трека нет",
+            "команда prev должна доходить до плеера, а не падать как неизвестная"
+        );
     }
 
     #[test]
